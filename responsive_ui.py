@@ -1068,6 +1068,14 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         if self._running or self._osm_loading or self._footprint_loading or self._planning or self._export_active:
             self.status.set("Tunggu pekerjaan lain selesai sebelum Retry Jalan OSM.")
             return
+        offline=self.osm_mode.get()=="pbf"
+        pbf_file=self._pbf_file
+        if offline:
+            try:
+                source_identity(pbf_file)
+            except (OSError,ValueError) as exc:
+                messagebox.showerror("PBF Lokal",str(exc))
+                return
         revision=self._revision
         bbox=bounds(self.lines,self.points)
         self._running=True
@@ -1086,7 +1094,16 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
 
         def worker():
             try:
-                result=fetch_roads_only(bbox,progress=progress,force_empty=True)
+                if offline:
+                    local=extract_osm_pbf(pbf_file,bbox,progress=progress,
+                                          roads_only=True)
+                    result={"roads":local["roads"],
+                            "status":"READY" if local["roads"] else "COMPLETE_EMPTY",
+                            "successful_tiles":1,"failed_tiles":0,
+                            "empty_tiles":0 if local["roads"] else 1,
+                            "warnings":[]}
+                else:
+                    result=fetch_roads_only(bbox,progress=progress,force_empty=True)
                 error=None
             except Exception as exc:
                 result=None
@@ -1104,15 +1121,14 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         match=re.search(r"OSM ROAD tile\s+(\d+)/(\d+)",message)
         percent=(max(5,min(90,5+85*int(match.group(1))/
                            max(int(match.group(2)),1))) if match else 7)
-        self._record_progress(percent,message)
+        self._record_progress(25 if message.startswith("OSM PBF") else percent,message)
 
     def _roads_only_done(self,revision,result,error):
         self._running=False
         self._road_recovery_running=False
-        self.road_recovery_button.configure(
-            state="normal",text="Retry Jalan OSM Saja · tanpa Google")
-        self.osm_button.configure(state="normal",
-                                  text="Ambil / gunakan cache OSM + Google")
+        self.road_recovery_button.configure(state="normal")
+        self.osm_button.configure(state="normal")
+        self._osm_source_changed(persist=False)
         if revision!=self._revision:
             self._update_generate_button()
             return
@@ -1128,9 +1144,11 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._record_progress(100,"Retry Jalan OSM selesai · "+summary)
         self._update_generate_button()
         if state in ("FAILED","PARTIAL","COMPLETE_EMPTY"):
+            advice=("Periksa cakupan file PBF dan area KMZ."
+                    if self.osm_mode.get()=="pbf" else
+                    "Coba ulang nanti ketika Overpass tersedia.")
             messagebox.showwarning("Pemulihan jalan OSM",summary+
-                "\nData Google Buildings dan KML tetap tersedia. "
-                "Coba ulang nanti jika server Overpass sibuk.")
+                "\nData Google Buildings dan KML tetap tersedia. "+advice)
 
     def _osm_intermediate(self,revision,osm):
         """Show acquired roads/OSM buildings while Google downloads gigabytes."""
