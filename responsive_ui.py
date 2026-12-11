@@ -1320,6 +1320,10 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
 
 
 if __name__=="__main__":
+    # Mandatory for multiprocessing child parser when frozen as Windows
+    # PyInstaller --onefile: intercept --multiprocessing-fork BEFORE Tk.Tk.
+    import multiprocessing
+    multiprocessing.freeze_support()
     from pbs_login_gate import start_gated
     root=tk.Tk()
     start_gated(root,ResponsiveNRP)
