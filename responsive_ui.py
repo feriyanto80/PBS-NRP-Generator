@@ -962,9 +962,19 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             messagebox.showwarning("OSM + Google",
                 "Import file KML/KMZ terlebih dahulu.")
             return
-        if self._running or self._footprint_loading or self._planning:
+        if (self._running or self._footprint_loading or self._planning
+                or self._export_active):
             self.status.set("Akuisisi sedang berjalan; lihat log progres.")
             return
+        offline=self.osm_mode.get()=="pbf"
+        pbf_file=self._pbf_file
+        add_google=bool(self.with_google.get())
+        if offline:
+            try:
+                source_identity(pbf_file)
+            except (OSError,ValueError) as exc:
+                messagebox.showerror("PBF Lokal",str(exc))
+                return
         revision=self._revision
         bb=bounds(self.lines,self.points)
         self._running=True
@@ -973,13 +983,20 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._last_download_logged=-1
         self.progress_log.delete(0,"end")
         self.google_download_value.set(0)
-        self.google_download_stage.set("GOOGLE · menunggu OSM selesai")
-        self.google_download_detail.set("0.000 GB diunduh · menunggu katalog")
+        self.google_download_stage.set(
+            "GOOGLE · menunggu PBF" if offline and add_google else
+            "GOOGLE · dinonaktifkan" if not add_google else
+            "GOOGLE · menunggu OSM selesai")
+        self.google_download_detail.set(
+            "Tidak membutuhkan koneksi Google" if not add_google else
+            "0.000 GB diunduh · menunggu katalog")
         self._show_progress_banner()
         self.osm_button.configure(state="disabled",text="Mengambil OSM + Google...")
         self.road_recovery_button.configure(state="disabled")
         self._update_generate_button()
-        self._record_progress(1,"Mulai OSM → Google (disk cache + resume) → Merge → Sheet Planning. Generate terkunci.")
+        self._record_progress(1,(
+            "Mulai PBF Lokal → Google opsional → Merge → Sheet Planning; tanpa Overpass"
+            if offline else "Mulai Overpass → Google opsional → Merge → Sheet Planning"))
 
         def progress(message):
             try:
@@ -992,16 +1009,21 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             osm_error=None
             google={"polygons":[],"status":"unavailable","reason":"belum dicoba"}
             try:
-                progress("OSM: memeriksa cache tile dan server cadangan")
-                osm=fetch_osm(bb,progress=progress)
+                if offline:
+                    progress("OSM PBF: membaca cache snapshot atau memindai PBF lokal")
+                    osm=extract_osm_pbf(pbf_file,bb,progress=progress)
+                else:
+                    progress("OSM: memeriksa cache tile dan server cadangan")
+                    osm=fetch_osm(bb,progress=progress)
                 progress(f"OSM: {len(osm.get('roads',[]))} jalan, "
                          f"{len(osm.get('buildings',[]))} bangunan berhasil")
                 self.root.after(0,lambda data=osm:self._osm_intermediate(revision,data))
             except Exception as exc:
                 osm_error=str(exc)
-                progress("OSM: query gabungan gagal; coba highway-only")
-            # On zero road ways, retry HIGHWAY ONLY without losing footprints.
-            if not osm or not osm.get("roads"):
+                progress(("OSM PBF: FAILED · "+str(exc)[:150]) if offline
+                         else "OSM: query gabungan gagal; coba highway-only")
+            # In offline mode NEVER fall back to Overpass, even with zero roads.
+            if not offline and (not osm or not osm.get("roads")):
                 try:
                     progress("OSM ROAD: zero-road cache repair dan failover")
                     road_result=fetch_roads_only(bb,progress=progress)
@@ -1014,7 +1036,12 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                 except Exception as exc:
                     osm_error="Recovery jalan gagal: "+str(exc)[:180]
             try:
-                if self._google_polygons and self._google_status=="ready":
+                if not add_google:
+                    google={"polygons":self._google_polygons,
+                            "status":"ready" if self._google_polygons else "disabled",
+                            "reason":"Google tidak dipilih"}
+                    progress("Google Buildings: dilewati (mode offline sepenuhnya)")
+                elif self._google_polygons and self._google_status=="ready":
                     google={"polygons":self._google_polygons,
                             "status":"ready",
                             "reason":"footprint tersimpan dipakai ulang"}
@@ -1112,7 +1139,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._raw_osm=osm
         self._apply_sources()
         self.progress_text.set(
-            "OSM siap: {} jalan, {} bangunan. Google masih mengunduh/scan cache. Generate terkunci.".format(
+            "OSM siap: {} jalan, {} bangunan. Google diproses jika diaktifkan. Generate terkunci.".format(
                 len(osm.get("roads",[])),len(osm.get("buildings",[]))))
 
     def _acquisition_done(self,revision,osm,google,osm_error):
