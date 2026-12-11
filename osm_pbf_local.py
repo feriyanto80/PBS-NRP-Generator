@@ -6,6 +6,7 @@ scanning a country-wide extract; completed area snapshots are cached by
 exact source file identity and project bbox. The original PBF is never edited.
 """
 import hashlib
+import gc
 import math
 import os
 import tempfile
@@ -183,6 +184,13 @@ def extract_osm_pbf(path,bbox,cache_dir=None,progress=None,roads_only=False):
             raise RuntimeError(
                 "Pembacaan PBF lokal gagal. Periksa file PBF, izin tulis "
                 "cache, dan ruang disk: "+str(exc)[:220]) from exc
+        finally:
+            # On Windows the libosmium file-backed location index holds an
+            # OS file handle until its C++ owner is destroyed. Destroy it
+            # BEFORE TemporaryDirectory attempts unlink; otherwise the first
+            # actual PBF scan fails with WinError 32 (file in use).
+            del handler
+            gc.collect()
 
     features=list(results.values())
     roads=sum(x["category"]=="roads" for x in features)
