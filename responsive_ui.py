@@ -1,4 +1,4 @@
-"""Adaptive desktop shell v1.0.22.8.
+"""Adaptive desktop shell v1.0.22.9.
 
 Three-pane desktop, two-pane laptop and single-pane small-screen layouts.
 Independent mousewheel/+/- zoom and mouse-drag pan on map and sheet previews.
@@ -17,6 +17,7 @@ from app import bounds, viewport
 from adaptive_sheets import plan_sheets
 from launcher import NRPApp
 from osm_acquisition import fetch_osm
+from osm_pbf_local import extract_osm_pbf,source_identity
 from osm_road_recovery import fetch_roads_only, merge_recovered_roads
 from google_auto import acquire_google
 from google_stream import default_cache
@@ -40,14 +41,22 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._google_status = "Belum diambil"
         self._google_cache_dir = default_cache()
         self._cache_settings = os.path.join(os.path.dirname(default_cache()), "settings.json")
+        config={}
+
         try:
             with open(self._cache_settings,encoding="utf-8") as source:
                 config=json.load(source)
             selected=config.get("google_cache_dir","")
             if selected and os.path.isabs(selected):
                 self._google_cache_dir=selected
-        except (OSError,ValueError,TypeError):
-            pass
+        except (OSError,ValueError,TypeError,AttributeError):
+            config={}
+        self._pbf_file=config.get("pbf_file","") if isinstance(config,dict) else ""
+        saved_mode=config.get("osm_mode","overpass") if isinstance(config,dict) else "overpass"
+        self.osm_mode=tk.StringVar(value=saved_mode if saved_mode in ("overpass","pbf") else "overpass")
+        self.with_google=tk.BooleanVar(value=bool(config.get("with_google",True)))
+        self.osm_pbf_label=tk.StringVar(value="PBF lokal: "+(
+            self._pbf_file if self._pbf_file else "belum dipilih"))
         self.cache_dir_text = tk.StringVar(value="Cache Google: "+self._google_cache_dir)
         self._planned_sheets = []
         self._sheet_report = {}
@@ -96,7 +105,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self.google_download_stage = tk.StringVar(value="Google Buildings · menunggu unduhan")
         self.google_download_detail = tk.StringVar(value="Belum ada file yang sedang diunduh")
         self.overall_progress_label = tk.StringVar(value="PROGRES PEKERJAAN · 0%")
-        root.title("PBS Network Route Plan Generator v1.0.22.8")
+        root.title("PBS Network Route Plan Generator v1.0.22.9")
         root.configure(bg="#eef2f6")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         dw=max(620,min(sw-60,1550))
@@ -113,7 +122,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         root=self.root
         header=tk.Frame(root,bg="#164b82",height=53)
         header.pack(fill="x")
-        tk.Label(header,text="PBS  Network Route Plan Generator   v1.0.22.8",
+        tk.Label(header,text="PBS  Network Route Plan Generator   v1.0.22.9",
                  bg="#164b82",fg="white",font=("Segoe UI",15,"bold"),
                  anchor="w").pack(side="left",fill="x",expand=True,padx=16,pady=10)
         self.header_steps=tk.Frame(root,bg="#e4edf6")
@@ -287,11 +296,32 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self.osm_button=tk.Button(panel,text="Ambil / gunakan cache OSM + Google",
                                   command=self.load_osm,wraplength=250)
         self.osm_button.pack(fill="x",padx=12,pady=4)
+        source_row=tk.Frame(panel,bg="white")
+        source_row.pack(fill="x",padx=10,pady=(4,1))
+        tk.Radiobutton(source_row,text="Overpass Online",
+                       variable=self.osm_mode,value="overpass",
+                       command=self._osm_source_changed,bg="white",
+                       font=("Segoe UI",8)).pack(side="left")
+        tk.Radiobutton(source_row,text="PBF Lokal (Offline)",
+                       variable=self.osm_mode,value="pbf",
+                       command=self._osm_source_changed,bg="white",
+                       font=("Segoe UI",8)).pack(side="left")
+        self.pbf_button=tk.Button(panel,text="Pilih indonesia-latest.osm.pbf di Laptop...",
+                                  command=self.choose_osm_pbf,bg="#e8f1fa",
+                                  fg="#174b75")
+        self.pbf_button.pack(fill="x",padx=12,pady=(1,1))
+        tk.Label(panel,textvariable=self.osm_pbf_label,bg="white",
+                 font=("Segoe UI",8),fg="#53616d",wraplength=250,
+                 justify="left").pack(fill="x",padx=12,pady=(0,1))
+        tk.Checkbutton(panel,text="Tambahkan Google Buildings (online/cache)",
+                       variable=self.with_google,command=self._save_osm_preferences,
+                       bg="white").pack(anchor="w",padx=8,pady=(1,3))
         self.road_recovery_button=tk.Button(
             panel,text="Retry Jalan OSM Saja · tanpa Google",
             command=self.retry_osm_roads,wraplength=250,
             bg="#e8f1fa",fg="#174b75")
         self.road_recovery_button.pack(fill="x",padx=12,pady=(0,4))
+        self._osm_source_changed(persist=False)
         tk.Button(panel,text="Folder Cache Google (pilih disk penyimpanan)",
                   command=self.choose_google_cache).pack(fill="x",padx=12,pady=(3,2))
         tk.Label(panel,textvariable=self.cache_dir_text,bg="white",fg="#647484",
@@ -811,6 +841,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
 
     def _stage_percentage(self,message):
         """Stage-based weighted progress, with actual byte fraction for Google tiles."""
+        if message.startswith("OSM PBF"):
+            return 63 if ("CACHE HIT" in message or "ekstraksi selesai" in message) else 25
         if message.startswith("OSM tile"):
             match=re.search(r"tile\s+(\d+)\s*/\s*(\d+)",message)
             if match:
@@ -849,6 +881,58 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             return
         self._record_progress(self._stage_percentage(message),message)
 
+    def _save_osm_preferences(self):
+        """Persist PBF source without overwriting Google cache settings."""
+        try:
+            os.makedirs(os.path.dirname(self._cache_settings),exist_ok=True)
+            data={"google_cache_dir":self._google_cache_dir,
+                  "pbf_file":self._pbf_file,
+                  "osm_mode":self.osm_mode.get(),
+                  "with_google":bool(self.with_google.get())}
+            temp=self._cache_settings+".tmp"
+            with open(temp,"w",encoding="utf-8") as out:
+                json.dump(data,out,ensure_ascii=False,indent=2)
+            os.replace(temp,self._cache_settings)
+        except OSError as exc:
+            self.status.set("Pengaturan OSM tidak tersimpan: "+str(exc)[:100])
+
+    def _osm_source_changed(self,persist=True):
+        offline=self.osm_mode.get()=="pbf"
+        self.osm_button.configure(
+            text=("Ambil OSM dari PBF Lokal + Google Opsional" if offline
+                  else "Ambil / gunakan cache OSM + Google"))
+        self.road_recovery_button.configure(
+            text=("Baca Jalan dari PBF Lokal · cache" if offline
+                  else "Retry Jalan OSM Saja · tanpa Google"))
+        if persist:
+            self._save_osm_preferences()
+        self.status.set("Sumber OSM: "+("PBF Offline" if offline else "Overpass Online"))
+
+    def choose_osm_pbf(self):
+        if (self._running or self._osm_loading or self._footprint_loading
+                or self._planning or self._export_active):
+            messagebox.showwarning("OSM PBF","Tunggu pekerjaan lain selesai.")
+            return
+        chosen=filedialog.askopenfilename(
+            title="Pilih file indonesia-latest.osm.pbf dari laptop",
+            filetypes=[("OpenStreetMap PBF","*.osm.pbf *.pbf"),
+                       ("Semua file","*.*")],
+            initialdir=os.path.dirname(self._pbf_file)
+                if os.path.isfile(self._pbf_file) else os.path.expanduser("~"))
+        if not chosen:return
+        try:
+            identity=source_identity(chosen)
+        except (OSError,ValueError) as exc:
+            messagebox.showerror("PBF Lokal",str(exc))
+            return
+        self._pbf_file=identity["file"]
+        self.osm_pbf_label.set(
+            f"PBF lokal: {os.path.basename(self._pbf_file)} · "
+            f"{identity['bytes']/1024**3:.2f} GB")
+        self.osm_mode.set("pbf")
+        self._osm_source_changed()
+        self.status.set("File PBF dipilih. Impor KMZ dan klik Ambil OSM.")
+
     def choose_google_cache(self):
         """Choose persistent cache drive before a potentially multi-GB download."""
         if self._running or self._osm_loading:
@@ -865,8 +949,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             self._google_cache_dir=os.path.abspath(chosen)
             self.cache_dir_text.set("Cache Google: "+self._google_cache_dir)
             os.makedirs(os.path.dirname(self._cache_settings),exist_ok=True)
-            with open(self._cache_settings,"w",encoding="utf-8") as output:
-                json.dump({"google_cache_dir":self._google_cache_dir},output)
+            self._save_osm_preferences()
             self.status.set("Lokasi Google cache disimpan: "+self._google_cache_dir)
         except OSError as exc:
             messagebox.showerror("Folder Cache",str(exc))
@@ -879,9 +962,19 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             messagebox.showwarning("OSM + Google",
                 "Import file KML/KMZ terlebih dahulu.")
             return
-        if self._running or self._footprint_loading or self._planning:
+        if (self._running or self._footprint_loading or self._planning
+                or self._export_active):
             self.status.set("Akuisisi sedang berjalan; lihat log progres.")
             return
+        offline=self.osm_mode.get()=="pbf"
+        pbf_file=self._pbf_file
+        add_google=bool(self.with_google.get())
+        if offline:
+            try:
+                source_identity(pbf_file)
+            except (OSError,ValueError) as exc:
+                messagebox.showerror("PBF Lokal",str(exc))
+                return
         revision=self._revision
         bb=bounds(self.lines,self.points)
         self._running=True
@@ -890,13 +983,20 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._last_download_logged=-1
         self.progress_log.delete(0,"end")
         self.google_download_value.set(0)
-        self.google_download_stage.set("GOOGLE · menunggu OSM selesai")
-        self.google_download_detail.set("0.000 GB diunduh · menunggu katalog")
+        self.google_download_stage.set(
+            "GOOGLE · menunggu PBF" if offline and add_google else
+            "GOOGLE · dinonaktifkan" if not add_google else
+            "GOOGLE · menunggu OSM selesai")
+        self.google_download_detail.set(
+            "Tidak membutuhkan koneksi Google" if not add_google else
+            "0.000 GB diunduh · menunggu katalog")
         self._show_progress_banner()
         self.osm_button.configure(state="disabled",text="Mengambil OSM + Google...")
         self.road_recovery_button.configure(state="disabled")
         self._update_generate_button()
-        self._record_progress(1,"Mulai OSM → Google (disk cache + resume) → Merge → Sheet Planning. Generate terkunci.")
+        self._record_progress(1,(
+            "Mulai PBF Lokal → Google opsional → Merge → Sheet Planning; tanpa Overpass"
+            if offline else "Mulai Overpass → Google opsional → Merge → Sheet Planning"))
 
         def progress(message):
             try:
@@ -909,16 +1009,21 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             osm_error=None
             google={"polygons":[],"status":"unavailable","reason":"belum dicoba"}
             try:
-                progress("OSM: memeriksa cache tile dan server cadangan")
-                osm=fetch_osm(bb,progress=progress)
+                if offline:
+                    progress("OSM PBF: membaca cache snapshot atau memindai PBF lokal")
+                    osm=extract_osm_pbf(pbf_file,bb,progress=progress)
+                else:
+                    progress("OSM: memeriksa cache tile dan server cadangan")
+                    osm=fetch_osm(bb,progress=progress)
                 progress(f"OSM: {len(osm.get('roads',[]))} jalan, "
                          f"{len(osm.get('buildings',[]))} bangunan berhasil")
                 self.root.after(0,lambda data=osm:self._osm_intermediate(revision,data))
             except Exception as exc:
                 osm_error=str(exc)
-                progress("OSM: query gabungan gagal; coba highway-only")
-            # On zero road ways, retry HIGHWAY ONLY without losing footprints.
-            if not osm or not osm.get("roads"):
+                progress(("OSM PBF: FAILED · "+str(exc)[:150]) if offline
+                         else "OSM: query gabungan gagal; coba highway-only")
+            # In offline mode NEVER fall back to Overpass, even with zero roads.
+            if not offline and (not osm or not osm.get("roads")):
                 try:
                     progress("OSM ROAD: zero-road cache repair dan failover")
                     road_result=fetch_roads_only(bb,progress=progress)
@@ -931,7 +1036,12 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                 except Exception as exc:
                     osm_error="Recovery jalan gagal: "+str(exc)[:180]
             try:
-                if self._google_polygons and self._google_status=="ready":
+                if not add_google:
+                    google={"polygons":self._google_polygons,
+                            "status":"ready" if self._google_polygons else "disabled",
+                            "reason":"Google tidak dipilih"}
+                    progress("Google Buildings: dilewati (mode offline sepenuhnya)")
+                elif self._google_polygons and self._google_status=="ready":
                     google={"polygons":self._google_polygons,
                             "status":"ready",
                             "reason":"footprint tersimpan dipakai ulang"}
@@ -958,6 +1068,14 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         if self._running or self._osm_loading or self._footprint_loading or self._planning or self._export_active:
             self.status.set("Tunggu pekerjaan lain selesai sebelum Retry Jalan OSM.")
             return
+        offline=self.osm_mode.get()=="pbf"
+        pbf_file=self._pbf_file
+        if offline:
+            try:
+                source_identity(pbf_file)
+            except (OSError,ValueError) as exc:
+                messagebox.showerror("PBF Lokal",str(exc))
+                return
         revision=self._revision
         bbox=bounds(self.lines,self.points)
         self._running=True
@@ -976,7 +1094,16 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
 
         def worker():
             try:
-                result=fetch_roads_only(bbox,progress=progress,force_empty=True)
+                if offline:
+                    local=extract_osm_pbf(pbf_file,bbox,progress=progress,
+                                          roads_only=True)
+                    result={"roads":local["roads"],
+                            "status":"READY" if local["roads"] else "COMPLETE_EMPTY",
+                            "successful_tiles":1,"failed_tiles":0,
+                            "empty_tiles":0 if local["roads"] else 1,
+                            "warnings":[]}
+                else:
+                    result=fetch_roads_only(bbox,progress=progress,force_empty=True)
                 error=None
             except Exception as exc:
                 result=None
@@ -994,15 +1121,14 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         match=re.search(r"OSM ROAD tile\s+(\d+)/(\d+)",message)
         percent=(max(5,min(90,5+85*int(match.group(1))/
                            max(int(match.group(2)),1))) if match else 7)
-        self._record_progress(percent,message)
+        self._record_progress(25 if message.startswith("OSM PBF") else percent,message)
 
     def _roads_only_done(self,revision,result,error):
         self._running=False
         self._road_recovery_running=False
-        self.road_recovery_button.configure(
-            state="normal",text="Retry Jalan OSM Saja · tanpa Google")
-        self.osm_button.configure(state="normal",
-                                  text="Ambil / gunakan cache OSM + Google")
+        self.road_recovery_button.configure(state="normal")
+        self.osm_button.configure(state="normal")
+        self._osm_source_changed(persist=False)
         if revision!=self._revision:
             self._update_generate_button()
             return
@@ -1018,9 +1144,11 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._record_progress(100,"Retry Jalan OSM selesai · "+summary)
         self._update_generate_button()
         if state in ("FAILED","PARTIAL","COMPLETE_EMPTY"):
+            advice=("Periksa cakupan file PBF dan area KMZ."
+                    if self.osm_mode.get()=="pbf" else
+                    "Coba ulang nanti ketika Overpass tersedia.")
             messagebox.showwarning("Pemulihan jalan OSM",summary+
-                "\nData Google Buildings dan KML tetap tersedia. "
-                "Coba ulang nanti jika server Overpass sibuk.")
+                "\nData Google Buildings dan KML tetap tersedia. "+advice)
 
     def _osm_intermediate(self,revision,osm):
         """Show acquired roads/OSM buildings while Google downloads gigabytes."""
@@ -1029,7 +1157,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._raw_osm=osm
         self._apply_sources()
         self.progress_text.set(
-            "OSM siap: {} jalan, {} bangunan. Google masih mengunduh/scan cache. Generate terkunci.".format(
+            "OSM siap: {} jalan, {} bangunan. Google diproses jika diaktifkan. Generate terkunci.".format(
                 len(osm.get("roads",[])),len(osm.get("buildings",[]))))
 
     def _acquisition_done(self,revision,osm,google,osm_error):
@@ -1080,6 +1208,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self.osm_button.configure(state="normal",
                                   text="Ambil / gunakan cache OSM + Google")
         self.road_recovery_button.configure(state="normal")
+        self._osm_source_changed(persist=False)
         self._update_generate_button()
         if not roads and not buildings:
             messagebox.showwarning("Basemap belum lengkap",
