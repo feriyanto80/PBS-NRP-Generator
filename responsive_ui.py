@@ -52,9 +52,12 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         except (OSError,ValueError,TypeError,AttributeError):
             config={}
         self._pbf_file=config.get("pbf_file","") if isinstance(config,dict) else ""
+        self._pbf_cache_dir=config.get("pbf_cache_dir") or os.path.join(
+            os.path.expanduser("~"),".pbs_nrp","osm_pbf_cache")
         saved_mode=config.get("osm_mode","overpass") if isinstance(config,dict) else "overpass"
         self.osm_mode=tk.StringVar(value=saved_mode if saved_mode in ("overpass","pbf") else "overpass")
         self.with_google=tk.BooleanVar(value=bool(config.get("with_google",True)))
+        self.pbf_cache_label=tk.StringVar(value="Cache PBF: "+self._pbf_cache_dir)
         self.osm_pbf_label=tk.StringVar(value="PBF lokal: "+(
             self._pbf_file if self._pbf_file else "belum dipilih"))
         self.cache_dir_text = tk.StringVar(value="Cache Google: "+self._google_cache_dir)
@@ -313,6 +316,11 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         tk.Label(panel,textvariable=self.osm_pbf_label,bg="white",
                  font=("Segoe UI",8),fg="#53616d",wraplength=250,
                  justify="left").pack(fill="x",padx=12,pady=(0,1))
+        tk.Button(panel,text="Folder Cache PBF (pilih disk/SSD)",
+                  command=self.choose_pbf_cache).pack(fill="x",padx=12,pady=(2,1))
+        tk.Label(panel,textvariable=self.pbf_cache_label,bg="white",
+                 font=("Segoe UI",8),fg="#53616d",wraplength=250,
+                 justify="left").pack(fill="x",padx=12,pady=(0,2))
         tk.Checkbutton(panel,text="Tambahkan Google Buildings (online/cache)",
                        variable=self.with_google,command=self._save_osm_preferences,
                        bg="white").pack(anchor="w",padx=8,pady=(1,3))
@@ -887,6 +895,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             os.makedirs(os.path.dirname(self._cache_settings),exist_ok=True)
             data={"google_cache_dir":self._google_cache_dir,
                   "pbf_file":self._pbf_file,
+                  "pbf_cache_dir":self._pbf_cache_dir,
                   "osm_mode":self.osm_mode.get(),
                   "with_google":bool(self.with_google.get())}
             temp=self._cache_settings+".tmp"
@@ -907,6 +916,24 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         if persist:
             self._save_osm_preferences()
         self.status.set("Sumber OSM: "+("PBF Offline" if offline else "Overpass Online"))
+
+    def choose_pbf_cache(self):
+        if (self._running or self._osm_loading or self._footprint_loading
+                or self._planning or self._export_active):
+            messagebox.showwarning("Cache PBF","Tunggu pemrosesan OSM selesai.")
+            return
+        chosen=filedialog.askdirectory(
+            title="Pilih folder cache indeks & hasil ekstraksi PBF (SSD disarankan)",
+            initialdir=self._pbf_cache_dir if os.path.isdir(self._pbf_cache_dir)
+                       else os.path.expanduser("~"))
+        if not chosen:return
+        try:
+            os.makedirs(chosen,exist_ok=True)
+            self._pbf_cache_dir=os.path.abspath(chosen)
+            self.pbf_cache_label.set("Cache PBF: "+self._pbf_cache_dir)
+            self._save_osm_preferences()
+        except OSError as exc:
+            messagebox.showerror("Folder Cache PBF",str(exc))
 
     def choose_osm_pbf(self):
         if (self._running or self._osm_loading or self._footprint_loading
@@ -968,6 +995,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             return
         offline=self.osm_mode.get()=="pbf"
         pbf_file=self._pbf_file
+        pbf_cache_dir=self._pbf_cache_dir
         add_google=bool(self.with_google.get())
         if offline:
             try:
@@ -1011,7 +1039,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             try:
                 if offline:
                     progress("OSM PBF: membaca cache snapshot atau memindai PBF lokal")
-                    osm=extract_osm_pbf(pbf_file,bb,progress=progress)
+                    osm=extract_osm_pbf(pbf_file,bb,cache_dir=pbf_cache_dir,
+                                        progress=progress)
                 else:
                     progress("OSM: memeriksa cache tile dan server cadangan")
                     osm=fetch_osm(bb,progress=progress)
@@ -1070,6 +1099,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             return
         offline=self.osm_mode.get()=="pbf"
         pbf_file=self._pbf_file
+        pbf_cache_dir=self._pbf_cache_dir
         if offline:
             try:
                 source_identity(pbf_file)
@@ -1095,7 +1125,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         def worker():
             try:
                 if offline:
-                    local=extract_osm_pbf(pbf_file,bbox,progress=progress,
+                    local=extract_osm_pbf(pbf_file,bbox,cache_dir=pbf_cache_dir,
+                                          progress=progress,
                                           roads_only=True)
                     result={"roads":local["roads"],
                             "status":"READY" if local["roads"] else "COMPLETE_EMPTY",
