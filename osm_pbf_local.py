@@ -8,6 +8,10 @@ exact source file identity and project bbox. The original PBF is never edited.
 import hashlib
 import gc
 import math
+import multiprocessing
+import queue
+import shutil
+import time
 import os
 import tempfile
 from pathlib import Path
@@ -91,7 +95,8 @@ def _clip_way(points,area,is_building):
         return []
 
 
-def extract_osm_pbf(path,bbox,cache_dir=None,progress=None,roads_only=False):
+def extract_osm_pbf(path,bbox,cache_dir=None,progress=None,roads_only=False,
+                    _worker=False,_node_dir=None):
     """Read user-local Indonesia .osm.pbf, clip to KMZ, cache source+area snapshot.
 
     Does not use Overpass or download anything. A repeat with an unchanged
@@ -123,6 +128,13 @@ def extract_osm_pbf(path,bbox,cache_dir=None,progress=None,roads_only=False):
                 "pbf_cache":"HIT","pbf_source":identity["file"],
                 "pbf_scanned_ways":cached.get("scanned_ways",0)}
 
+    if not _worker:
+        # Run native PyOsmium in its own process. This is mandatory on
+        # Windows: a sparse_file_array can retain its OS handle even after
+        # Python GC. The child process exits to release the mapping before
+        # the parent removes its potentially huge temporary node index.
+        return _extract_isolated(identity["file"],bbox,folder,progress,
+                                 roads_only=roads_only)
     try:
         import osmium
     except ImportError as exc:
@@ -172,25 +184,20 @@ def extract_osm_pbf(path,bbox,cache_dir=None,progress=None,roads_only=False):
                             "Terlalu banyak fitur OSM dalam bbox. "
                             "Kecilkan area proyek agar CAD tetap responsif.")
 
-    with tempfile.TemporaryDirectory(prefix="nrp_pbf_nodes_",dir=folder) as tmp:
-        # Disk-backed sparse node index. Never hold Indonesia's full node
-        # table in Python dictionaries. The original PBF remains untouched.
-        node_index=str(Path(tmp)/"nodes.cache")
-        handler=BBoxHandler()
-        try:
-            handler.apply_file(identity["file"],locations=True,
-                               idx="sparse_file_array,"+node_index)
-        except Exception as exc:
-            raise RuntimeError(
-                "Pembacaan PBF lokal gagal. Periksa file PBF, izin tulis "
-                "cache, dan ruang disk: "+str(exc)[:220]) from exc
-        finally:
-            # On Windows the libosmium file-backed location index holds an
-            # OS file handle until its C++ owner is destroyed. Destroy it
-            # BEFORE TemporaryDirectory attempts unlink; otherwise the first
-            # actual PBF scan fails with WinError 32 (file in use).
-            del handler
-            gc.collect()
+    if not _node_dir or not os.path.isdir(_node_dir):
+        raise RuntimeError("Folder indeks PBF sementara tidak tersedia")
+    node_index=str(Path(_node_dir)/"nodes.cache")
+    handler=BBoxHandler()
+    try:
+        handler.apply_file(identity["file"],locations=True,
+                           idx="sparse_file_array,"+node_index)
+    except Exception as exc:
+        raise RuntimeError(
+            "Pembacaan PBF lokal gagal. Periksa file PBF, izin tulis "
+            "cache, dan ruang disk: "+str(exc)[:220]) from exc
+    finally:
+        del handler
+        gc.collect()
 
     features=list(results.values())
     roads=sum(x["category"]=="roads" for x in features)
@@ -211,3 +218,77 @@ def extract_osm_pbf(path,bbox,cache_dir=None,progress=None,roads_only=False):
             "pbf_cache":"BUILT","pbf_source":identity["file"],
             "pbf_scanned_ways":scan_count[0],
             "pbf_skipped_invalid_ways":skipped_missing[0]}
+
+
+def _scan_child(path,bbox,folder,node_dir,events):
+    """Separate interpreter exits after writing JSON to release Windows mmap."""
+    try:
+        extract_osm_pbf(path,bbox,cache_dir=folder,
+                        progress=lambda msg:events.put(("progress",msg)),
+                        _worker=True,_node_dir=node_dir)
+        events.put(("done",""))
+    except BaseException as exc:
+        events.put(("error",f"{type(exc).__name__}: {str(exc)[:500]}"))
+
+
+def _extract_isolated(path,bbox,folder,progress,roads_only=False):
+    """Run heavy native PBF parsing in child; no Tk calls or HTTP requests."""
+    ctx=multiprocessing.get_context("spawn")
+    node_dir=tempfile.mkdtemp(prefix="nrp_pbf_nodes_",dir=folder)
+    events=ctx.Queue()
+    child=ctx.Process(target=_scan_child,
+                      args=(path,bbox,folder,node_dir,events),
+                      name="NRP-PBF-Offline-Extractor",daemon=True)
+    status=None
+    try:
+        child.start()
+        while True:
+            try:
+                event=events.get(timeout=.35)
+            except queue.Empty:
+                if not child.is_alive():
+                    break
+                continue
+            kind,msg=event
+            if kind=="progress":
+                progress(msg)
+            elif kind in ("done","error"):
+                status=(kind,msg)
+                break
+        # Child wrote and atomically finalized cached result before DONE.
+        child.join(timeout=8)
+        if child.is_alive():
+            # Only kill our PRIVATE parser process, never the GUI.
+            # Snapshot is already complete, and file handle is released.
+            child.terminate()
+            child.join(timeout=5)
+        if status is None or status[0]=="error":
+            reason=status[1] if status else f"worker exit={child.exitcode}"
+            raise RuntimeError("Ekstraksi PBF lokal gagal: "+reason)
+        # Read the newly created snapshot. Never scan the PBF a second time.
+        output=extract_osm_pbf(path,bbox,cache_dir=folder,
+                               progress=lambda message:None,roads_only=roads_only,
+                               _worker=True,_node_dir=node_dir)
+        if output.get("pbf_cache")!="HIT":
+            raise RuntimeError("Snapshot PBF tidak tersedia setelah worker selesai")
+        output["pbf_cache"]="BUILT"
+        output["source"]="OpenStreetMap PBF lokal (offline)"
+        progress(f"OSM PBF: ekstraksi selesai · {len(output['roads']):,} jalan, "
+                 f"{len(output['buildings']):,} bangunan · cache disimpan")
+        return output
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(timeout=5)
+        events.close()
+        events.join_thread()
+        # Index is closed when child process exits. Bound repeated cleanup
+        # attempts against antivirus scanning the file on Windows.
+        for attempt in range(4):
+            try:
+                shutil.rmtree(node_dir)
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                time.sleep(.20*(attempt+1))
