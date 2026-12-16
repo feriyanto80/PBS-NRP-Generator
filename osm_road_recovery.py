@@ -74,16 +74,19 @@ def _way_features(data):
     return features
 
 
-def _overpass_roads(bb,endpoint,opener):
+def _overpass_roads(bb,endpoint,opener,primary=False):
     west,south,east,north=bb
     box=",".join(f"{v:.7f}" for v in (south,west,north,east))
     # Highway ONLY. Never fetch footprints again in road recovery.
     query='[out:json][timeout:25];way["highway"]('+box+');out geom;'
     body=urllib.parse.urlencode({"data":query}).encode()
-    request=urllib.request.Request(endpoint,data=body,
-                   headers={"User-Agent":"PBS-NRP-Generator/1.0.22.6 (OSM road recovery)",
-                            "Accept":"application/json"})
-    with opener(request,timeout=36) as response:
+    headers={"User-Agent":"PBS-NRP-Generator/1.0.22.10 (OSM road recovery)",
+             "Accept":"application/json"}
+    if urllib.parse.urlsplit(endpoint).hostname=="osm.pbsgroup.id":
+        key=os.environ.get("PBS_OSM_API_KEY","").strip()
+        if key: headers["X-API-Key"]=key
+    request=urllib.request.Request(endpoint,data=body,headers=headers)
+    with opener(request,timeout=12 if primary else 36) as response:
         return _way_features(json.load(response))
 
 
@@ -171,9 +174,11 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
             if blocked_until[endpoint]>clock():
                 continue
             host=urllib.parse.urlsplit(endpoint).hostname or endpoint
-            progress(f"OSM ROAD tile {i}/{len(tiles)}: mencoba {host}")
+            progress(f"OSM ROAD tile {i}/{len(tiles)}: "+
+                     ("PBS UTAMA" if endpoint==instances[0] else "BACKUP")+" "+host)
             try:
-                roads=_overpass_roads(tile,endpoint,opener)
+                roads=_overpass_roads(tile,endpoint,opener,
+                                     primary=(endpoint==instances[0]))
                 now=clock()
                 _write_cache(_road_cache_name(folder,tile),
                     {"features":roads,"checked_at":now,
@@ -191,7 +196,9 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
                     TimeoutError,OSError,ValueError) as exc:
                 status=getattr(exc,"code",None)
                 failures[endpoint]+=1
-                if status==429 or failures[endpoint]>=2:
+                if status==429 or failures[endpoint]>=(1 if endpoint==instances[0] else 2):
+                    # The main PBS server is skipped after its first failure
+                    # for this acquisition job, not retried for every tile.
                     blocked_until[endpoint]=clock()+COOLDOWN_SECONDS
                 reason=f"{host}: HTTP {status}" if status else f"{host}: {str(exc)[:90]}"
                 warnings.append(reason)
