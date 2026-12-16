@@ -106,12 +106,20 @@ def _missing_prefix(data,position,previous):
     if match:
         candidates.append(match.group(1))
     candidates.extend(m.group(1) for m in ATTR_PREFIX.finditer(fragment))
+    root_start,root_end=_root_opening(data)
+    root_opening=data[root_start:root_end+1]
     for candidate in candidates:
         try:
             prefix=candidate.decode("ascii")
         except UnicodeError:
             continue
         if prefix in previous or prefix.lower() in ("xml","xmlns"):
+            continue
+        declaration=rb"\\bxmlns:"+re.escape(candidate)+rb"\\s*="
+        # A prefix already declared on the root or on this tag is not
+        # responsible for an Expat unbound-prefix error. Other prefixes
+        # in the same opening tag may be the actual offender.
+        if re.search(declaration,root_opening) or re.search(declaration,fragment):
             continue
         return prefix
     return None
