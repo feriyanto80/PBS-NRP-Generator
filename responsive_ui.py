@@ -956,6 +956,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                   "pbf_file":self._pbf_file,
                   "pbf_cache_dir":self._pbf_cache_dir,
                   "osm_mode":self.osm_mode.get(),
+                  "pbs_use_api_key":bool(self.pbs_use_api_key.get()),
                   "with_google":bool(self.with_google.get()),
                   "overpass_primary":self.overpass_primary.get()}
             temp=self._cache_settings+".tmp"
@@ -979,10 +980,24 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             self.status.set(str(exc))
             return False
 
+    def _pbs_key_changed(self):
+        enabled=self.osm_mode.get()=="pbs" and self.pbs_use_api_key.get()
+        self.pbs_key_entry.configure(state="normal" if enabled else "disabled")
+        self._save_osm_preferences()
+
+    def _active_pbs_key(self):
+        if self.osm_mode.get()!="pbs" or not self.pbs_use_api_key.get():
+            return None
+        return validate_api_key(self.pbs_api_key.get())
+
     def _overpass_progress_status(self,message):
         """Update status from actual attempted endpoint, never invent ONLINE."""
         if "CACHE HIT" in message:
             self.overpass_status.set("CACHE HIT · API tidak dipanggil")
+        elif "OVERPASS ONLINE" in message and "READY" in message:
+            self.overpass_status.set("OVERPASS ONLINE · sumber publik aktif")
+        elif "OVERPASS ONLINE" in message and "FAILED" in message:
+            self.overpass_status.set("OVERPASS ONLINE gagal · mencoba backup publik")
         elif "PBS PRIMARY" in message and "READY" in message:
             self.overpass_status.set("PBS PRIMARY ONLINE · sumber aktif")
         elif "PBS PRIMARY" in message and "FAILED" in message:
@@ -999,9 +1014,15 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
             self.overpass_status.set("CACHE ONLY · semua tile dibaca lokal")
 
     def _osm_source_changed(self,persist=True):
-        offline=self.osm_mode.get()=="pbf"
+        mode=self.osm_mode.get()
+        offline=mode=="pbf"
         if offline:
             self.overpass_status.set("PBF OFFLINE · tidak menghubungi Overpass")
+        elif mode=="online":
+            self.overpass_status.set("OVERPASS ONLINE · hanya server publik (cache-first)")
+        else:
+            self.overpass_status.set("PBS PRIMARY · backup publik otomatis (cache-first)")
+        self._pbs_key_changed()
         self.osm_button.configure(
             text=("Ambil OSM dari PBF Lokal + Google Opsional" if offline
                   else "Ambil / gunakan cache OSM + Google"))
@@ -1010,7 +1031,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                   else "Retry Jalan OSM Saja · tanpa Google"))
         if persist:
             self._save_osm_preferences()
-        self.status.set("Sumber OSM: "+("PBF Offline" if offline else "Overpass Online"))
+        self.status.set("Sumber OSM: "+("PBF Offline" if offline else
+                       "Overpass Online (Publik)" if mode=="online" else "Overpass PBS"))
 
     def choose_pbf_cache(self):
         if (self._running or self._osm_loading or self._footprint_loading
@@ -1092,14 +1114,16 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         pbf_file=self._pbf_file
         pbf_cache_dir=self._pbf_cache_dir
         add_google=bool(self.with_google.get())
+        configured_api_key=None
         if offline:
             configured_endpoints=None
         else:
             try:
-                configured_endpoints=get_endpoints(
-                    self.overpass_primary.get())
+                configured_endpoints=select_endpoints(
+                    self.osm_mode.get(),self.overpass_primary.get())
+                configured_api_key=self._active_pbs_key()
             except ValueError as exc:
-                messagebox.showerror("PBS Overpass Endpoint",str(exc))
+                messagebox.showerror("PBS Overpass / API Key",str(exc))
                 return
             self._save_osm_preferences()
         if offline:
@@ -1129,7 +1153,9 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._update_generate_button()
         self._record_progress(1,(
             "Mulai PBF Lokal → Google opsional → Merge → Sheet Planning; tanpa Overpass"
-            if offline else "Mulai Overpass → Google opsional → Merge → Sheet Planning"))
+            if offline else ("Mulai PBS Overpass → Google opsional → Merge → Sheet Planning"
+                             if self.osm_mode.get()=="pbs" else
+                             "Mulai Overpass publik → Google opsional → Merge → Sheet Planning")))
 
         def progress(message):
             try:
@@ -1149,7 +1175,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                 else:
                     progress("OSM: memeriksa cache tile dan server cadangan")
                     osm=fetch_osm(bb,progress=progress,
-                                  endpoints=configured_endpoints)
+                                  endpoints=configured_endpoints,
+                                  api_key=configured_api_key)
                 progress(f"OSM: {len(osm.get('roads',[]))} jalan, "
                          f"{len(osm.get('buildings',[]))} bangunan berhasil")
                 self.root.after(0,lambda data=osm:self._osm_intermediate(revision,data))
@@ -1162,7 +1189,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                 try:
                     progress("OSM ROAD: zero-road cache repair dan failover")
                     road_result=fetch_roads_only(bb,progress=progress,
-                                                     endpoints=configured_endpoints)
+                                                     endpoints=configured_endpoints,
+                                                     api_key=configured_api_key)
                     osm=merge_recovered_roads(osm or self._raw_osm,road_result)
                     if road_result["status"] in ("READY","COMPLETE_EMPTY"):
                         osm_error=None
@@ -1208,11 +1236,14 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         pbf_file=self._pbf_file
         pbf_cache_dir=self._pbf_cache_dir
         configured_endpoints=None
+        configured_api_key=None
         if not offline:
             try:
-                configured_endpoints=get_endpoints(self.overpass_primary.get())
+                configured_endpoints=select_endpoints(
+                    self.osm_mode.get(),self.overpass_primary.get())
+                configured_api_key=self._active_pbs_key()
             except ValueError as exc:
-                messagebox.showerror("PBS Overpass Endpoint",str(exc))
+                messagebox.showerror("PBS Overpass / API Key",str(exc))
                 return
         if offline:
             try:
@@ -1250,7 +1281,8 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                 else:
                     result=fetch_roads_only(bbox,progress=progress,
                                             endpoints=configured_endpoints,
-                                            force_empty=True)
+                                            force_empty=True,
+                                            api_key=configured_api_key)
                 error=None
             except Exception as exc:
                 result=None
