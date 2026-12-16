@@ -208,7 +208,8 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
     status=("FAILED" if checked==0 else
             "PARTIAL" if failed else
             "COMPLETE_EMPTY" if not roads else "READY")
-    mode=("CACHE_ONLY" if cache_hits==checked else
+    mode=("FAILED" if checked==0 else
+          "CACHE_ONLY" if cache_hits==checked else
           "CACHE_AND_"+health.mode() if cache_hits else health.mode())
     progress(f"OSM ROAD: {mode} · {len(roads)} ruas, "
              f"{cache_hits} tile dari cache")
