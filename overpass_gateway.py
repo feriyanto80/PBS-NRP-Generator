@@ -1,4 +1,4 @@
-"""PBS primary Overpass API gateway with cache-first failover (v1.0.22.10).
+"""PBS/public Overpass source selection with optional PBS-only API key (v1.0.22.12).
 
 All external requests remain in osm_acquisition and osm_road_recovery.
 This module only validates endpoints and tracks run-local availability.
@@ -51,9 +51,44 @@ def get_endpoints(primary=None,backups=None):
     return tuple(unique)
 
 
+def select_endpoints(mode="pbs",primary=DEFAULT_PRIMARY):
+    """Source routing: PBS/default with failover, independent public, or PBF."""
+    if mode=="pbs":
+        return get_endpoints(primary)
+    if mode=="online":
+        return get_endpoints(PUBLIC_BACKUPS[0],PUBLIC_BACKUPS[1:])
+    if mode=="pbf":
+        return ()
+    raise ValueError("Mode sumber OSM tidak dikenali")
+
+
+def validate_api_key(value):
+    """Protect HTTP headers; key must never appear in URL or progress logs."""
+    if not isinstance(value,str):
+        raise ValueError("API key PBS tidak valid")
+    key=value.strip()
+    if not key or len(key)>512 or any(ord(c)<33 or ord(c)>126 for c in key):
+        raise ValueError("API key PBS harus 1-512 karakter ASCII tanpa spasi")
+    return key
+
+
 def endpoint_label(endpoint,primary):
-    return ("PBS PRIMARY" if endpoint.casefold()==primary.casefold()
-            else "BACKUP "+(urlsplit(endpoint).hostname or "Overpass"))
+    if endpoint.casefold()==primary.casefold():
+        return ("PBS PRIMARY" if urlsplit(endpoint).hostname==
+                urlsplit(DEFAULT_PRIMARY).hostname else "OVERPASS ONLINE")
+    return "BACKUP "+(urlsplit(endpoint).hostname or "Overpass")
+
+
+def request_headers(endpoint,primary,api_key=None):
+    """A key can only go to the PBS hostname, never a public endpoint."""
+    headers={"User-Agent":"PBS-NRP-Generator/1.0.22.12 (+OpenStreetMap)",
+             "Accept":"application/json"}
+    if api_key is not None:
+        if urlsplit(primary).hostname!=urlsplit(DEFAULT_PRIMARY).hostname:
+            raise ValueError("API key PBS hanya boleh digunakan pada domain PBS")
+        if endpoint.casefold()==primary.casefold():
+            headers["X-API-Key"]=validate_api_key(api_key)
+    return headers
 
 
 class OverpassHealth:
@@ -103,9 +138,10 @@ class OverpassHealth:
 
     def mode(self):
         if self.successes[self.primary]:
+            pbs=urlsplit(self.primary).hostname==urlsplit(DEFAULT_PRIMARY).hostname
             if sum(self.successes.values())==self.successes[self.primary]:
-                return "PBS_PRIMARY"
-            return "PBS_AND_BACKUP"
+                return "PBS_PRIMARY" if pbs else "OVERPASS_ONLINE"
+            return "PBS_AND_BACKUP" if pbs else "ONLINE_AND_BACKUP"
         if sum(self.successes.values()):
             return "BACKUP_ACTIVE"
         return "FAILED"
