@@ -17,6 +17,7 @@ from pathlib import Path
 
 from osm_acquisition import (ENDPOINTS, _cache_name, _read_cache, _write_cache,
                              _tile_boxes, _split)
+from overpass_gateway import OverpassHealth
 
 EMPTY_TTL_SECONDS=6*3600
 COOLDOWN_SECONDS=90
@@ -139,14 +140,14 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
     progress=progress or (lambda text:None)
     tiles=list(_tile_boxes(bb))
     # Failure circuit breakers are per run. Do not permanently blacklist APIs.
-    failures={e:0 for e in instances}
-    blocked_until={e:0 for e in instances}
+    health=OverpassHealth(instances,clock=clock)
     features={}
     checked=0
     empty=0
     failed=0
     warnings=[]
     cache_hits=0
+    used_endpoints=set()
 
     def collect(items):
         for item in items:
@@ -162,16 +163,16 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
                 empty+=1
             else:
                 collect(cached)
-            progress(f"OSM ROAD tile {i}/{len(tiles)}: {state}")
+            progress(f"OSM ROAD tile {i}/{len(tiles)}: {state} (tanpa HTTP)")
             continue
 
         acquired=False
         # Circuit-breaker avoids hammering a down server for every tile.
-        for endpoint in sorted(instances,key=lambda e:failures[e]):
-            if blocked_until[endpoint]>clock():
-                continue
+        for endpoint in health.available():
             host=urllib.parse.urlsplit(endpoint).hostname or endpoint
-            progress(f"OSM ROAD tile {i}/{len(tiles)}: mencoba {host}")
+            label=health.label(endpoint)
+            progress(f"OSM ROAD tile {i}/{len(tiles)}: {label} · {host}")
+            health.start(endpoint)
             try:
                 roads=_overpass_roads(tile,endpoint,opener)
                 now=clock()
@@ -183,22 +184,22 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
                     empty+=1
                 collect(roads)
                 acquired=True
-                failures[endpoint]=0
+                health.success(endpoint)
+                used_endpoints.add(endpoint)
                 progress(f"OSM ROAD tile {i}/{len(tiles)}: "+
-                         ("READY" if roads else "COMPLETE_EMPTY"))
+                         ("READY" if roads else "COMPLETE_EMPTY")+
+                         f" via {label}")
                 break
             except (urllib.error.HTTPError,urllib.error.URLError,
                     TimeoutError,OSError,ValueError) as exc:
                 status=getattr(exc,"code",None)
-                failures[endpoint]+=1
-                if status==429 or failures[endpoint]>=2:
-                    blocked_until[endpoint]=clock()+COOLDOWN_SECONDS
-                reason=f"{host}: HTTP {status}" if status else f"{host}: {str(exc)[:90]}"
+                health.failure(endpoint,exc)
+                reason=f"{label}: HTTP {status}" if status else f"{label}: {str(exc)[:90]}"
                 warnings.append(reason)
                 progress(f"OSM ROAD: {reason}, failover...")
                 # Lightweight backoff; no busy polling or unbounded wait.
                 if status in RETRIABLE:
-                    sleep(min(.25*failures[endpoint],1.0))
+                    sleep(min(.25*health.failures[endpoint],1.0))
         if not acquired:
             failed+=1
             progress(f"OSM ROAD tile {i}/{len(tiles)}: FAILED, lanjut tile lain")
@@ -207,8 +208,14 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
     status=("FAILED" if checked==0 else
             "PARTIAL" if failed else
             "COMPLETE_EMPTY" if not roads else "READY")
+    mode=("CACHE_ONLY" if cache_hits==checked else
+          "CACHE_AND_"+health.mode() if cache_hits else health.mode())
+    progress(f"OSM ROAD: {mode} · {len(roads)} ruas, "
+             f"{cache_hits} tile dari cache")
     return {"roads":roads,"status":status,"partial":bool(failed),
             "successful_tiles":checked,"failed_tiles":failed,
             "empty_tiles":empty,"cached_tiles":cache_hits,
             "total_tiles":len(tiles),"warnings":warnings[-10:],
-            "source":"OpenStreetMap Overpass highway-only"}
+            "source_mode":mode,"primary_endpoint":health.primary,
+            "endpoints_used":[endpoint for endpoint in instances if endpoint in used_endpoints],
+            "source":"OpenStreetMap PBS/Overpass highway-only"}
