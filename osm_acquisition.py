@@ -9,11 +9,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ENDPOINTS = (
-    "https://overpass.private.coffee/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
-)
+from overpass_authority import PBS_PRIMARY_DEFAULT, build_endpoints
+
+# PBS first, then public backups; changeable in the GUI.
+ENDPOINTS = build_endpoints()
 TILE_SIZE = 0.015
 MAX_TILES = 196
 
@@ -45,7 +44,7 @@ def _write_cache(path, obj):
             os.unlink(tmp)
 
 
-def _get_one(bb, cache_dir, endpoints, opener, sleep, progress):
+def _get_one(bb, cache_dir, endpoints, opener, sleep, progress, circuit=None):
     cached_path = _cache_name(cache_dir, bb)
     cached = _read_cache(cached_path)
     if cached is not None:
@@ -56,12 +55,21 @@ def _get_one(bb, cache_dir, endpoints, opener, sleep, progress):
     request_body = urllib.parse.urlencode({"data": query}).encode()
     errors = []
     for index, endpoint in enumerate(endpoints):
-        progress(f"OSM: server cadangan {index + 1}/{len(endpoints)}")
-        request = urllib.request.Request(endpoint, data=request_body, headers={
-            "User-Agent": "PBS-NRP-Generator/1.0.5 (+OSM)",
-            "Accept": "application/json"})
+        if circuit is not None and endpoint in circuit["blocked"]:
+            progress(f"OSM: lewati server tidak sehat ({index+1}/{len(endpoints)})")
+            continue
+        role="PBS UTAMA" if endpoint.startswith("https://osm.pbsgroup.id/") else f"backup {index+1}/{len(endpoints)}"
+        progress(f"OSM: mencoba {role} · {urllib.parse.urlsplit(endpoint).hostname}")
+        headers={"User-Agent":"PBS-NRP-Generator/1.0.22.10 (+OSM)",
+                 "Accept":"application/json"}
+        # Optional X-API-Key is only sent to the PBS host, never public backups.
+        # Credentials are provided via environment, NOT saved in settings.json.
+        if urllib.parse.urlsplit(endpoint).hostname=="osm.pbsgroup.id":
+            key=os.environ.get("PBS_OSM_API_KEY","").strip()
+            if key: headers["X-API-Key"]=key
+        request = urllib.request.Request(endpoint,data=request_body,headers=headers)
         try:
-            with opener(request, timeout=45) as response:
+            with opener(request, timeout=12 if index==0 else 45) as response:
                 payload = json.load(response)
             if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
                 raise ValueError("Overpass returned invalid JSON")
@@ -82,15 +90,24 @@ def _get_one(bb, cache_dir, endpoints, opener, sleep, progress):
                                          "category": category, "points": geometry})
             result = {"features": features}
             _write_cache(cached_path, result)
+            if circuit is not None:
+                circuit["failures"][endpoint]=0
+            progress(f"OSM: sukses {role} · {len(features)} fitur")
             return result
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
                 OSError, ValueError) as exc:
-            errors.append(f"{endpoint.split('/')[2]}: {str(exc)[:95]}")
-            # A mirror may reject a request with 403/404 while other mirrors work.
-            # Try all configured instances before considering tile subdivision.
-            if index < len(endpoints) - 1:
-                sleep(min(.25 + index * .5, 1))
-    raise RuntimeError("Semua server OSM gagal: " + " | ".join(errors))
+            errors.append(f"{urllib.parse.urlsplit(endpoint).hostname}: {str(exc)[:95]}")
+            if circuit is not None:
+                circuit["failures"][endpoint]+=1
+                # PBS must not time out on every tile when offline; public
+                # backup endpoints get two chances before being skipped.
+                if circuit["failures"][endpoint]>=(1 if index==0 else 2):
+                    circuit["blocked"].add(endpoint)
+            progress(f"OSM: {role} tidak tersedia · failover berikutnya")
+            if index < len(endpoints)-1:
+                sleep(min(.25+index*.5,1))
+    raise RuntimeError("Semua server OSM gagal: " +
+                       (" | ".join(errors) if errors else "semua endpoint dibatasi selama job"))
 
 
 def _tile_boxes(bb):
@@ -133,11 +150,12 @@ def fetch_osm(bb, cache_dir=None, progress=None, endpoints=None, opener=None, sl
     tiles = list(_tile_boxes(bb))
     unique, errors = {}, []
     successes = 0
+    circuit={"blocked":set(),"failures":{endpoint:0 for endpoint in endpoints}}
 
     def get_region(region, depth=0):
         nonlocal successes
         try:
-            result = _get_one(region, folder, endpoints, opener, sleep, progress)
+            result = _get_one(region, folder, endpoints, opener, sleep, progress, circuit)
             for f in result["features"]:
                 unique[f["key"]] = (f["category"], f["points"])
             successes += 1
