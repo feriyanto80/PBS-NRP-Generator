@@ -4,6 +4,7 @@ import os
 import re
 import zipfile
 from xml.etree import ElementTree as ET
+from kml_namespace_repair import parse_kml_xml
 
 
 def _tag_name(tag):
@@ -19,10 +20,7 @@ class TypedPointName(str):
 
 
 def parse_kml_bytes(source):
-    try:
-        root = ET.fromstring(source)
-    except ET.ParseError as exc:
-        raise ValueError(f'XML KML tidak valid: {exc}') from exc
+    root = parse_kml_xml(source)
     lines, points = [], []
     # KML geometry names are often numeric (e.g. 001, 002); the type lives in
     # the parent Folder or ExtendedData. Keep that authority so symbol classes
