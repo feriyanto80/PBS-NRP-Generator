@@ -1,4 +1,4 @@
-"""Adaptive desktop shell v1.0.22.11.
+"""Adaptive desktop shell v1.0.22.12.
 
 Three-pane desktop, two-pane laptop and single-pane small-screen layouts.
 Independent mousewheel/+/- zoom and mouse-drag pan on map and sheet previews.
@@ -17,7 +17,7 @@ from app import bounds, viewport
 from adaptive_sheets import plan_sheets
 from launcher import NRPApp
 from osm_acquisition import fetch_osm
-from overpass_gateway import DEFAULT_PRIMARY,get_endpoints,validate_endpoint
+from overpass_gateway import DEFAULT_PRIMARY,select_endpoints,validate_endpoint,validate_api_key
 from osm_pbf_local import extract_osm_pbf,source_identity
 from osm_road_recovery import fetch_roads_only, merge_recovered_roads
 from google_auto import acquire_google
@@ -55,8 +55,13 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self._pbf_file=config.get("pbf_file","") if isinstance(config,dict) else ""
         self._pbf_cache_dir=config.get("pbf_cache_dir") or os.path.join(
             os.path.expanduser("~"),".pbs_nrp","osm_pbf_cache")
-        saved_mode=config.get("osm_mode","overpass") if isinstance(config,dict) else "overpass"
-        self.osm_mode=tk.StringVar(value=saved_mode if saved_mode in ("overpass","pbf") else "overpass")
+        saved_mode=config.get("osm_mode","pbs") if isinstance(config,dict) else "pbs"
+        # The legacy "overpass" option was PBS-first; migrate without loss.
+        if saved_mode=="overpass": saved_mode="pbs"
+        self.osm_mode=tk.StringVar(value=saved_mode if saved_mode in ("pbs","online","pbf") else "pbs")
+        self.pbs_use_api_key=tk.BooleanVar(value=bool(config.get("pbs_use_api_key",False)))
+        # API key is deliberately session-only; do not store plaintext credentials.
+        self.pbs_api_key=tk.StringVar(value="")
         self.with_google=tk.BooleanVar(value=bool(config.get("with_google",True)))
         saved_primary=config.get("overpass_primary",DEFAULT_PRIMARY)
         try:
@@ -116,7 +121,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self.google_download_stage = tk.StringVar(value="Google Buildings · menunggu unduhan")
         self.google_download_detail = tk.StringVar(value="Belum ada file yang sedang diunduh")
         self.overall_progress_label = tk.StringVar(value="PROGRES PEKERJAAN · 0%")
-        root.title("PBS Network Route Plan Generator v1.0.22.11")
+        root.title("PBS Network Route Plan Generator v1.0.22.12")
         root.configure(bg="#eef2f6")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         dw=max(620,min(sw-60,1550))
@@ -133,7 +138,7 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         root=self.root
         header=tk.Frame(root,bg="#164b82",height=53)
         header.pack(fill="x")
-        tk.Label(header,text="PBS  Network Route Plan Generator   v1.0.22.11",
+        tk.Label(header,text="PBS  Network Route Plan Generator   v1.0.22.12",
                  bg="#164b82",fg="white",font=("Segoe UI",15,"bold"),
                  anchor="w").pack(side="left",fill="x",expand=True,padx=16,pady=10)
         self.header_steps=tk.Frame(root,bg="#e4edf6")
@@ -307,16 +312,17 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self.osm_button=tk.Button(panel,text="Ambil / gunakan cache OSM + Google",
                                   command=self.load_osm,wraplength=250)
         self.osm_button.pack(fill="x",padx=12,pady=4)
+        tk.Label(panel,text="Pilih sumber OSM (cache diprioritaskan):",
+                 bg="white",fg="#305879",font=("Segoe UI",8,"bold")
+                 ).pack(anchor="w",padx=12,pady=(4,1))
         source_row=tk.Frame(panel,bg="white")
-        source_row.pack(fill="x",padx=10,pady=(4,1))
-        tk.Radiobutton(source_row,text="Overpass Online",
-                       variable=self.osm_mode,value="overpass",
-                       command=self._osm_source_changed,bg="white",
-                       font=("Segoe UI",8)).pack(side="left")
-        tk.Radiobutton(source_row,text="PBF Lokal (Offline)",
-                       variable=self.osm_mode,value="pbf",
-                       command=self._osm_source_changed,bg="white",
-                       font=("Segoe UI",8)).pack(side="left")
+        source_row.pack(fill="x",padx=10,pady=(0,2))
+        for label,mode in (("Overpass PBS (Default)","pbs"),
+                           ("Overpass Online (Publik)","online"),
+                           ("PBF Lokal (Offline)","pbf")):
+            tk.Radiobutton(source_row,text=label,variable=self.osm_mode,
+                           value=mode,command=self._osm_source_changed,
+                           bg="white",font=("Segoe UI",8)).pack(anchor="w")
         tk.Label(panel,text="Overpass PBS utama · backup publik otomatis",
                  bg="white",fg="#305879",font=("Segoe UI",8,"bold")).pack(
                      anchor="w",padx=12,pady=(5,0))
@@ -325,9 +331,19 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         self.overpass_entry.pack(fill="x",padx=12,pady=(2,3))
         self.overpass_entry.bind("<FocusOut>",self._validate_overpass_primary)
         self.overpass_entry.bind("<Return>",self._validate_overpass_primary)
+        tk.Checkbutton(panel,text="Gunakan API key PBS (opsional)",
+                       variable=self.pbs_use_api_key,command=self._pbs_key_changed,
+                       bg="white",font=("Segoe UI",8)).pack(anchor="w",padx=12)
+        self.pbs_key_entry=tk.Entry(panel,textvariable=self.pbs_api_key,
+                                    show="*",font=("Consolas",8))
+        self.pbs_key_entry.pack(fill="x",padx=12,pady=(1,4))
+        tk.Label(panel,text="API key hanya dikirim ke PBS, tidak ke backup. "
+                 "Kunci tidak disimpan di file konfigurasi.",
+                 bg="white",fg="#647484",font=("Segoe UI",7),
+                 wraplength=250,justify="left").pack(fill="x",padx=12,pady=(0,4))
         tk.Label(panel,textvariable=self.overpass_status,bg="white",
-                 fg="#53616d",font=("Segoe UI",8),justify="left",
-                 wraplength=250).pack(fill="x",padx=12,pady=(0,4))
+                  fg="#53616d",font=("Segoe UI",8),justify="left",
+                  wraplength=250).pack(fill="x",padx=12,pady=(0,4))
         self.pbf_button=tk.Button(panel,text="Pilih indonesia-latest.osm.pbf di Laptop...",
                                   command=self.choose_osm_pbf,bg="#e8f1fa",
                                   fg="#174b75")
