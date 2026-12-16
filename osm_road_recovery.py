@@ -17,7 +17,7 @@ from pathlib import Path
 
 from osm_acquisition import (ENDPOINTS, _cache_name, _read_cache, _write_cache,
                              _tile_boxes, _split)
-from overpass_gateway import OverpassHealth
+from overpass_gateway import OverpassHealth,request_headers
 
 EMPTY_TTL_SECONDS=6*3600
 COOLDOWN_SECONDS=90
@@ -75,15 +75,14 @@ def _way_features(data):
     return features
 
 
-def _overpass_roads(bb,endpoint,opener):
+def _overpass_roads(bb,endpoint,opener,api_key=None,primary=None):
     west,south,east,north=bb
     box=",".join(f"{v:.7f}" for v in (south,west,north,east))
     # Highway ONLY. Never fetch footprints again in road recovery.
     query='[out:json][timeout:25];way["highway"]('+box+');out geom;'
     body=urllib.parse.urlencode({"data":query}).encode()
     request=urllib.request.Request(endpoint,data=body,
-                   headers={"User-Agent":"PBS-NRP-Generator/1.0.22.6 (OSM road recovery)",
-                            "Accept":"application/json"})
+                   headers=request_headers(endpoint,primary or endpoint,api_key))
     with opener(request,timeout=36) as response:
         return _way_features(json.load(response))
 
@@ -116,7 +115,7 @@ def merge_recovered_roads(old_osm,recovery):
 
 
 def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
-                     opener=None,sleep=None,clock=None,force_empty=False):
+                     opener=None,sleep=None,clock=None,force_empty=False,api_key=None):
     """Return road-only acquisition result with finite, bounded failover.
 
     One tile per OSM tile; on service failure move to another independent
@@ -174,7 +173,7 @@ def fetch_roads_only(bb,cache_dir=None,progress=None,endpoints=None,
             progress(f"OSM ROAD tile {i}/{len(tiles)}: {label} · {host}")
             health.start(endpoint)
             try:
-                roads=_overpass_roads(tile,endpoint,opener)
+                roads=_overpass_roads(tile,endpoint,opener,api_key,health.primary)
                 now=clock()
                 _write_cache(_road_cache_name(folder,tile),
                     {"features":roads,"checked_at":now,
