@@ -9,7 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from overpass_gateway import DEFAULT_ENDPOINTS,OverpassHealth
+from overpass_gateway import DEFAULT_ENDPOINTS,OverpassHealth,request_headers
 
 # One canonical priority list shared by combined OSM and Roads-Only.
 # PBS primary first, public Overpass only when PBS is unavailable.
@@ -45,7 +45,7 @@ def _write_cache(path, obj):
             os.unlink(tmp)
 
 
-def _get_one(bb, cache_dir, endpoints, opener, sleep, progress, health=None):
+def _get_one(bb, cache_dir, endpoints, opener, sleep, progress, health=None, api_key=None):
     """Return verified tile from persistent cache BEFORE any HTTP request.
 
     A successfully cached tile remains source-independent: if it was fetched
@@ -69,9 +69,8 @@ def _get_one(bb, cache_dir, endpoints, opener, sleep, progress, health=None):
     for index,endpoint in enumerate(available):
         label=health.label(endpoint)
         progress(f"OSM: {label} · server {index+1}/{len(available)}")
-        request=urllib.request.Request(endpoint,data=request_body,headers={
-            "User-Agent":"PBS-NRP-Generator/1.0.22.10 (+OpenStreetMap; PBS primary)",
-            "Accept":"application/json"})
+        request=urllib.request.Request(endpoint,data=request_body,
+                   headers=request_headers(endpoint,health.primary,api_key))
         health.start(endpoint)
         try:
             with opener(request,timeout=45) as response:
@@ -128,7 +127,7 @@ def _split(bb):
     return ((w, s, x, y), (x, s, e, y), (w, y, x, n), (x, y, e, n))
 
 
-def fetch_osm(bb, cache_dir=None, progress=None, endpoints=None, opener=None, sleep=None):
+def fetch_osm(bb, cache_dir=None, progress=None, endpoints=None, opener=None, sleep=None, api_key=None):
     """Fetch real OSM geometry, retaining successful cached tiles across retries.
 
     Injectable opener, endpoints, sleep allow offline unit tests.
@@ -157,7 +156,7 @@ def fetch_osm(bb, cache_dir=None, progress=None, endpoints=None, opener=None, sl
     def get_region(region, depth=0):
         nonlocal successes,cache_hits
         try:
-            result = _get_one(region, folder, endpoints, opener, sleep, progress,health)
+            result = _get_one(region, folder, endpoints, opener, sleep, progress,health,api_key)
             if result.get("_cache_hit"):
                 cache_hits += 1
             else:
