@@ -115,7 +115,7 @@ def _missing_prefix(data,position,previous):
             continue
         if prefix in previous or prefix.lower() in ("xml","xmlns"):
             continue
-        declaration=rb"\\bxmlns:"+re.escape(candidate)+rb"\\s*="
+        declaration=rb"\bxmlns:"+re.escape(candidate)+rb"\s*="
         # A prefix already declared on the root or on this tag is not
         # responsible for an Expat unbound-prefix error. Other prefixes
         # in the same opening tag may be the actual offender.
