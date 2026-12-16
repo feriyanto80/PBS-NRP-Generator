@@ -375,11 +375,20 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         tk.Label(panel,textvariable=self.progress_text,bg="white",
                  fg="#244861",font=("Segoe UI",8,"bold"),
                  wraplength=254,justify="left").pack(fill="x",padx=12)
-        self.progress_log=tk.Listbox(panel,height=7,activestyle="none",
-                                     font=("Segoe UI",8),
-                                     fg="#435466",bg="#f5f8fb",relief="flat",
-                                     selectbackground="#d1e1f4")
-        self.progress_log.pack(fill="x",padx=12,pady=(3,8))
+        log_frame=tk.Frame(panel,bg="#f5f8fb")
+        log_frame.pack(fill="x",padx=12,pady=(3,8))
+        log_scroll=ttk.Scrollbar(log_frame,orient="vertical")
+        log_scroll.pack(side="right",fill="y")
+        self.progress_log=tk.Listbox(log_frame,height=7,activestyle="none",
+                                      font=("Segoe UI",8),
+                                      fg="#435466",bg="#f5f8fb",relief="flat",
+                                      selectbackground="#d1e1f4",
+                                      yscrollcommand=log_scroll.set)
+        self.progress_log.pack(side="left",fill="both",expand=True)
+        log_scroll.configure(command=self.progress_log.yview)
+        self.progress_log.bind("<MouseWheel>",self._scroll_progress_log)
+        self.progress_log.bind("<Button-4>",self._scroll_progress_log)
+        self.progress_log.bind("<Button-5>",self._scroll_progress_log)
         tk.Label(panel,text="Google Open Buildings seluruh tile area, unduh/resume cache; "
                  "butuh ruang disk hingga beberapa GB.",bg="white",fg="#566476",
                  font=("Segoe UI",8),justify="left",wraplength=248).pack(fill="x",padx=12)
@@ -616,6 +625,17 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
         canvas.bind("<B1-Motion>",lambda e:self._drag_pan(kind,e.x,e.y))
         canvas.bind("<Double-Button-1>",lambda e:self._fit(kind))
 
+    def _scroll_progress_log(self,event):
+        """Scroll only job logs; do not also move the whole settings sidebar."""
+        if getattr(event,"num",None)==4:
+            lines=-3
+        elif getattr(event,"num",None)==5:
+            lines=3
+        else:
+            lines=-3 if event.delta>0 else 3
+        self.progress_log.yview_scroll(lines,"units")
+        return "break"
+
     def _route_scroll(self,event):
         # Wheel on sidebar children should scroll sidebar, never zoom a map.
         if event.widget in (self.map,self.mini):
@@ -750,10 +770,13 @@ class ResponsiveNRP(DWGAutoMixin, NRPApp):
                 if add_log:
                     self._last_download_logged=bucket
         if add_log:
+            # Keep historical log lines available and preserve manual reading.
+            follow_bottom=self.progress_log.yview()[1]>=0.999
             self.progress_log.insert("end",f"{percent:3.0f}%  {message[:150]}")
-            while self.progress_log.size()>35:
+            while self.progress_log.size()>2000:
                 self.progress_log.delete(0)
-            self.progress_log.yview_moveto(1.0)
+            if follow_bottom:
+                self.progress_log.yview_moveto(1.0)
 
     def _show_progress_banner(self):
         if not self.progress_banner.winfo_manager():
