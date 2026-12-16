@@ -10,6 +10,7 @@ import os
 import re
 import zipfile
 from xml.etree import ElementTree as ET
+from kml_namespace_repair import parse_kml_xml
 
 from shapely.geometry import Polygon, box
 
@@ -78,7 +79,7 @@ def audit_main_kml(path,bbox):
             raw=handle.read()
     else:
         raise ValueError("File jaringan harus KML atau KMZ")
-    root=ET.fromstring(raw)
+    root=parse_kml_xml(raw)
     region=box(*bbox)
     raw_polygons=0
     ignored=0
